@@ -1,3 +1,4 @@
+
 import os
 import re
 import html
@@ -164,7 +165,7 @@ def write_with_ai(item):
                 url,
                 headers={"x-goog-api-key": GEMINI_API_KEY},
                 json=payload,
-                timeout=(15, 120),
+                timeout=(15, 30),
             )
             response.raise_for_status()
 
