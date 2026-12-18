@@ -1,4 +1,3 @@
-
 import os
 import re
 import html
@@ -119,8 +118,6 @@ def remember_post(url):
         )
 
 
-
-
 def write_with_ai(item):
     prompt = f"""
 Ти — журналіст українського Telegram-каналу про Counter-Strike 2.
@@ -213,69 +210,6 @@ def write_with_ai(item):
     return None
 
 
-
-    # До трьох спроб звернення до Gemini
-    for attempt in range(3):
-        try:
-            print(f"Запит до Gemini. Спроба {attempt + 1}/3")
-
-            response = requests.post(
-                url,
-                headers={
-                    "x-goog-api-key": GEMINI_API_KEY
-                },
-                json=payload,
-                timeout=(15, 120),
-            )
-
-            response.raise_for_status()
-            break
-
-        except requests.exceptions.RequestException as exc:
-            print(
-                f"Gemini не відповів. "
-                f"Спроба {attempt + 1}/3: {exc}"
-            )
-
-            if attempt == 2:
-                raise
-
-            time.sleep(5)
-
-    data = response.json()
-
-    candidates = data.get("candidates", [])
-
-    if not candidates:
-        raise RuntimeError(
-            f"Gemini не повернув результат: {data}"
-        )
-
-    parts = candidates[0].get("content", {}).get("parts", [])
-
-    text = "".join(
-        part.get("text", "") for part in parts
-    ).strip()
-
-    if not text or text.upper() == "SKIP":
-        return None
-
-    # Прибираємо посилання
-    text = re.sub(
-        r"https?://\S+|www\.\S+",
-        "",
-        text
-    )
-
-    # Прибираємо зайві пробіли
-    text = re.sub(r"\s+", " ", text).strip()
-
-    if not text:
-        return None
-
-    return text[:400]
-
-
 def send_telegram(message):
     url = (
         f"https://api.telegram.org/bot"
@@ -320,7 +254,11 @@ def main():
 
         print(f"Обробляю новину: {item['title']}")
 
-        ai_text = write_with_ai(item)
+        try:
+            ai_text = write_with_ai(item)
+        except Exception as exc:
+            print(f"Не вдалося створити новину: {exc}")
+            return
 
         if not ai_text:
             remember_post(item["link"])
