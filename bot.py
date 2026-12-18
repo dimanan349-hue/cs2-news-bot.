@@ -119,29 +119,37 @@ def remember_post(url):
         )
 
 
+
 def write_with_ai(item):
     prompt = f"""
-Ти — редактор українського Telegram-каналу про Counter-Strike 2.
+Ти — професійний журналіст українського Telegram-каналу
+про Counter-Strike 2.
 
-Напиши коротку, цікаву та зрозумілу новину для гравців CS2.
+Твоє завдання — написати повноцінну, цікаву новину,
+а не просто перекласти заголовок.
 
-ОБОВ'ЯЗКОВІ ПРАВИЛА:
-- Пиши виключно українською мовою.
-- Максимум 400 символів разом із пробілами.
-- Від 1 до 3 коротких речень.
-- Використовуй тільки факти з наданої інформації.
-- Нічого не вигадуй.
-- Не додавай посилань або URL.
-- Не згадуй сайти, джерела чи авторів.
+ВИМОГИ:
+- Виключно українська мова.
+- Приблизно 200–400 символів.
+- 2–4 змістовні речення.
+- Поясни, що саме сталося.
+- Розкажи, чому ця новина важлива або цікава гравцям.
+- Збережи імена гравців, команд і турнірів.
+- Не вигадуй фактів, дат, результатів та цитат.
+- Не додавай посилань, сайтів і джерел.
 - Не додавай хештегів.
-- Не пиши вступів типу "Ось новина".
-- Додай 1 або 2 доречні емодзі.
-- Якщо інформація не стосується CS2 або кіберспорту,
-  поверни тільки слово SKIP.
-- Поверни тільки готовий текст новини.
+- Використовуй 1–3 доречні емодзі.
+- Не починай із фрази "Ось новина".
+- Поверни тільки готовий допис.
 
-Заголовок: {item['title']}
-Опис: {item['summary'] or 'Опис відсутній'}
+Якщо в матеріалі недостатньо інформації для повноцінної
+новини, поверни тільки SKIP.
+
+ЗАГОЛОВОК:
+{item['title']}
+
+ОПИС:
+{item['summary'] or 'Опис відсутній'}
 """
 
     url = (
@@ -150,20 +158,62 @@ def write_with_ai(item):
     )
 
     payload = {
-        "contents": [
-            {
-                "parts": [
-                    {"text": prompt}
-                ]
-            }
-        ],
+        "contents": [{"parts": [{"text": prompt}]}],
         "generationConfig": {
-            "temperature": 0.35,
-            "maxOutputTokens": 180,
+            "temperature": 0.55,
+            "maxOutputTokens": 400,
         },
     }
 
-    response = None
+    for attempt in range(3):
+        try:
+            print(f"Генерація новини: спроба {attempt + 1}/3")
+
+            response = requests.post(
+                url,
+                headers={"x-goog-api-key": GEMINI_API_KEY},
+                json=payload,
+                timeout=(15, 120),
+            )
+            response.raise_for_status()
+
+            data = response.json()
+            candidates = data.get("candidates", [])
+
+            if not candidates:
+                raise RuntimeError("Gemini не повернув новину")
+
+            parts = candidates[0].get("content", {}).get("parts", [])
+            text = "".join(
+                part.get("text", "") for part in parts
+            ).strip()
+
+            if not text or text.upper() == "SKIP":
+                return None
+
+            text = re.sub(r"https?://\S+|www\.\S+", "", text)
+            text = re.sub(r"\s+", " ", text).strip()
+
+            # Не публікуємо уривки замість повноцінної новини
+            if len(text) < 120:
+                print(f"Занадто коротка відповідь Gemini: {text}")
+                if attempt < 2:
+                    time.sleep(4)
+                    continue
+                return None
+
+            return text[:400]
+
+        except requests.exceptions.RequestException as exc:
+            print(f"Помилка Gemini: {exc}")
+
+            if attempt == 2:
+                raise
+
+            time.sleep(5)
+
+    return None
+
 
     # До трьох спроб звернення до Gemini
     for attempt in range(3):
