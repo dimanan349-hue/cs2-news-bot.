@@ -6,6 +6,7 @@ import html
 import sqlite3
 import logging
 import random
+import calendar
 from datetime import datetime, timedelta, timezone
 
 import requests
@@ -29,8 +30,8 @@ RSS_FEEDS = [
     "https://store.steampowered.com/feeds/news/app/730/?cc=us&l=english",
 ]
 
-DAYS_BACK = 14
-MAX_POSTS_PER_RUN = 1
+# Публікуємо тільки новини не старші трьох днів.
+DAYS_BACK = 3
 
 logging.basicConfig(
     level=logging.INFO,
@@ -133,11 +134,56 @@ def remember_topic(topic):
 
 
 # =====================================
+# ПЕРЕВІРКА УКРАЇНСЬКОЇ МОВИ
+# =====================================
+
+def is_ukrainian_text(text):
+    """
+    Перевіряє, чи текст справді написаний кирилицею,
+    а не складається переважно з англійських речень.
+    """
+
+    letters = re.findall(r"[A-Za-zА-Яа-яІіЇїЄєҐґ]", text)
+
+    if len(letters) < 60:
+        return False
+
+    cyrillic = re.findall(r"[А-Яа-яІіЇїЄєҐґ]", text)
+
+    if len(cyrillic) < 60:
+        return False
+
+    ratio = len(cyrillic) / len(letters)
+
+    return ratio >= 0.35
+
+
+# =====================================
+# ОЧИЩЕННЯ ТЕКСТУ
+# =====================================
+
+def clean_text(text):
+    text = html.unescape(text)
+    text = re.sub(r"<[^>]+>", " ", text)
+
+    text = text.replace("```", "")
+    text = re.sub(r"^#+\s*", "", text, flags=re.MULTILINE)
+    text = re.sub(r"\*\*(.*?)\*\*", r"\1", text)
+    text = re.sub(r"https?://\S+", "", text)
+
+    text = re.sub(r"[ \t]+", " ", text)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+
+    return text.strip()
+
+
+# =====================================
 # ОТРИМАННЯ НОВИН
 # =====================================
 
 def get_recent_items():
     items = []
+
     cutoff = datetime.now(timezone.utc) - timedelta(days=DAYS_BACK)
 
     for feed_url in RSS_FEEDS:
@@ -147,6 +193,7 @@ def get_recent_items():
                 timeout=25,
                 headers={"User-Agent": "CS2NewsBot/1.0"}
             )
+
             response.raise_for_status()
 
             feed = feedparser.parse(response.content)
@@ -166,21 +213,21 @@ def get_recent_items():
 
                 if entry.get("published_parsed"):
                     published = datetime.fromtimestamp(
-                        time.mktime(entry.published_parsed),
-                        tz=timezone.utc
-                    )
-                elif entry.get("updated_parsed"):
-                    published = datetime.fromtimestamp(
-                        time.mktime(entry.updated_parsed),
+                        calendar.timegm(entry.published_parsed),
                         tz=timezone.utc
                     )
 
+                elif entry.get("updated_parsed"):
+                    published = datetime.fromtimestamp(
+                        calendar.timegm(entry.updated_parsed),
+                        tz=timezone.utc
+                    )
+
+                # Якщо дата відома і новина застаріла — пропускаємо.
                 if published and published < cutoff:
                     continue
 
-                summary = re.sub(r"<[^>]+>", " ", summary)
-                summary = html.unescape(summary)
-                summary = re.sub(r"\s+", " ", summary).strip()
+                summary = clean_text(summary)
 
                 items.append({
                     "title": title,
@@ -192,7 +239,7 @@ def get_recent_items():
         except Exception as error:
             logging.warning("Помилка RSS: %s", error)
 
-    # Спочатку публікуємо найсвіжіші новини.
+    # Найсвіжіші новини — першими.
     items.sort(
         key=lambda item: item["published"] or datetime.min.replace(
             tzinfo=timezone.utc
@@ -213,17 +260,6 @@ class GeminiTemporaryError(Exception):
 
 class GeminiPermanentError(Exception):
     pass
-
-
-def clean_text(text):
-    text = text.strip()
-    text = text.replace("```", "")
-    text = re.sub(r"^#+\s*", "", text, flags=re.MULTILINE)
-    text = re.sub(r"\*\*(.*?)\*\*", r"\1", text)
-    text = re.sub(r"https?://\S+", "", text)
-    text = re.sub(r"\n{3,}", "\n\n", text)
-
-    return text.strip()
 
 
 def generate_with_gemini(prompt):
@@ -249,11 +285,10 @@ def generate_with_gemini(prompt):
             }
         ],
         "generationConfig": {
-            "maxOutputTokens": 900
+            "maxOutputTokens": 1200
         }
     }
 
-    # Три спроби з поступовим збільшенням паузи.
     for attempt in range(3):
         try:
             response = requests.post(
@@ -265,37 +300,38 @@ def generate_with_gemini(prompt):
 
             if response.status_code in (429, 500, 502, 503, 504):
                 logging.warning(
-                    "Gemini HTTP %s. Відповідь: %s",
+                    "Gemini HTTP %s: %s",
                     response.status_code,
                     response.text[:500]
                 )
+
                 raise GeminiTemporaryError(
-                    f"Тимчасова помилка Gemini: HTTP {response.status_code}"
+                    f"Тимчасова помилка Gemini HTTP {response.status_code}"
                 )
 
             if response.status_code >= 400:
                 logging.error(
-                    "Gemini HTTP %s. Відповідь: %s",
+                    "Gemini HTTP %s: %s",
                     response.status_code,
                     response.text[:1000]
                 )
+
                 raise GeminiPermanentError(
                     f"Помилка Gemini HTTP {response.status_code}"
                 )
 
             data = response.json()
+
             candidates = data.get("candidates", [])
 
             if not candidates:
-                logging.warning(
-                    "Gemini не повернув candidates: %s",
-                    str(data)[:1000]
-                )
                 raise GeminiTemporaryError(
                     "Gemini не повернув текст."
                 )
 
-            parts = candidates[0].get("content", {}).get("parts", [])
+            parts = candidates[0].get(
+                "content", {}
+            ).get("parts", [])
 
             result = "".join(
                 part.get("text", "")
@@ -313,36 +349,41 @@ def generate_with_gemini(prompt):
                 result = result[:3450].rsplit(" ", 1)[0] + "…"
 
             logging.info("Gemini успішно створив текст.")
+
             return result
 
         except GeminiPermanentError:
             raise
 
-        except GeminiTemporaryError:
-            pass
+        except GeminiTemporaryError as error:
+            logging.warning("%s", error)
 
         except requests.exceptions.Timeout:
             logging.warning(
-                "Gemini: перевищено час очікування, спроба %s/3.",
+                "Час очікування Gemini вичерпано. Спроба %s/3.",
                 attempt + 1
             )
 
         except requests.exceptions.RequestException as error:
             logging.warning(
-                "Помилка з'єднання з Gemini, спроба %s/3: %s",
-                attempt + 1,
+                "Помилка з'єднання з Gemini: %s",
                 error
             )
 
         except (ValueError, KeyError) as error:
             logging.warning(
-                "Не вдалося обробити відповідь Gemini: %s",
+                "Помилка обробки відповіді Gemini: %s",
                 error
             )
 
         if attempt < 2:
             pause = 10 * (attempt + 1)
-            logging.info("Наступна спроба Gemini через %s секунд.", pause)
+
+            logging.info(
+                "Повторна спроба через %s секунд.",
+                pause
+            )
+
             time.sleep(pause)
 
     raise GeminiTemporaryError(
@@ -351,91 +392,108 @@ def generate_with_gemini(prompt):
 
 
 # =====================================
-# РЕЗЕРВНИЙ ТЕКСТ ДЛЯ НОВИНИ
-# =====================================
-
-def create_news_fallback(item):
-    title = clean_text(item["title"])
-    summary = clean_text(item["summary"])
-
-    if summary:
-        if len(summary) > 1200:
-            summary = summary[:1150].rsplit(" ", 1)[0] + "…"
-
-        post = (
-            f"📰 {title}\n\n"
-            f"{summary}\n\n"
-            "🎮 Це новина зі світу Counter-Strike 2, "
-            "за якою варто стежити. Щойно з'явиться більше "
-            "підтвердженої інформації, її можна буде доповнити."
-        )
-    else:
-        post = (
-            f"📰 {title}\n\n"
-            "У світі Counter-Strike 2 з'явилася нова інформація. "
-            "Поки що подробиць у джерелі небагато, тому не будемо "
-            "додавати непідтверджені факти.\n\n"
-            "🎮 Стежимо за розвитком подій і чекатимемо "
-            "на додаткову інформацію."
-        )
-
-    return post
-
-
-# =====================================
-# СТВОРЕННЯ НОВИНИ
+# СТВОРЕННЯ УКРАЇНСЬКОЇ НОВИНИ
 # =====================================
 
 def create_news_post(item):
     prompt = f"""
-Ти професійний український редактор новин Counter-Strike 2.
+Ти професійний український журналіст і редактор
+великого Telegram-каналу про Counter-Strike 2.
 
-Напиши якісну публікацію для Telegram.
+ТВОЄ ЗАВДАННЯ:
+Перетвори інформацію з англомовного джерела
+на повноцінну, цікаву та грамотну НОВИНУ УКРАЇНСЬКОЮ МОВОЮ.
+
+ВАЖЛИВО:
+Джерело написане англійською, але готова публікація
+повинна бути українською мовою.
 
 Заголовок джерела:
 {item["title"]}
 
-Інформація з джерела:
+Текст джерела:
 {item["summary"]}
 
-Правила:
-- Тільки грамотна, природна українська мова.
-- Не перекладай англійські фрази дослівно.
-- Пояснюй новину простими словами.
-- Не вигадуй фактів, дат, результатів або цитат.
-- Якщо інформації мало, не додумуй подробиць.
-- Не пиши лише заголовок.
-- Поясни, що сталося і чому це цікаво гравцям.
-- Не додавай посилань.
+ПРАВИЛА:
+1. Пиши виключно українською мовою.
+2. Не залишай англійські речення з оригіналу.
+3. Не роби дослівний машинний переклад.
+4. Переказуй новину природно, як український журналіст.
+5. Назви команд, гравців, турнірів та карт залишай оригінальними:
+   NAVI, FURIA, Vitality, Mirage, Dust2 тощо.
+6. Не перекладай імена та назви команд.
+7. Не вигадуй фактів, дат, результатів, рахунків або цитат.
+8. Якщо інформації мало, чесно напиши тільки те, що відомо.
+9. Поясни, чому новина цікава українським гравцям.
+10. Не додавай посилань на джерела.
 
-Оформлення:
-🔥 Короткий зрозумілий заголовок
+СТИЛЬ:
+Живий, грамотний, сучасний український.
+Без канцеляризмів і дивних машинних фраз.
+Не використовуй російську мову.
+Не пиши англійські абзаци.
 
-2–4 невеликі абзаци.
+ФОРМАТ:
 
-📌 Що це означає?
+🔥 Цікавий український заголовок
+
+2–4 короткі абзаци з головною інформацією.
+
+📌 Чому це важливо?
 Коротке пояснення, якщо воно доречне.
 
-Доречно використовуй 2–5 емодзі.
-Залишай порожні рядки між абзацами.
-Обсяг приблизно 80–140 слів, якщо вистачає інформації.
+Використовуй 2–5 доречних емодзі.
+Обсяг приблизно 80–140 слів.
 
-Поверни тільки готовий допис.
+Поверни тільки готову українськомовну публікацію.
 """
 
-    try:
-        return generate_with_gemini(prompt)
+    # Якщо Gemini повернув англійську, просимо виправити.
+    for language_attempt in range(2):
+        try:
+            post = generate_with_gemini(prompt)
 
-    except (GeminiTemporaryError, GeminiPermanentError) as error:
-        logging.warning(
-            "Gemini не створив новину. Використовуємо резервний текст: %s",
-            error
-        )
-        return create_news_fallback(item)
+            if is_ukrainian_text(post):
+                return post
+
+            logging.warning(
+                "Gemini повернув текст не українською мовою. "
+                "Спроба виправити мову."
+            )
+
+            prompt = f"""
+Попередній результат був написаний не українською мовою.
+
+Перепиши його ПОВНІСТЮ українською мовою.
+Не залишай англійських речень.
+Назви команд, гравців і карт можеш залишити оригінальними.
+
+Інформація для новини:
+Заголовок: {item["title"]}
+Джерело: {item["summary"]}
+
+Створи природну українську Telegram-новину.
+Не вигадуй фактів.
+Обсяг 80–140 слів.
+Поверни тільки готовий допис українською мовою.
+"""
+
+        except (GeminiTemporaryError, GeminiPermanentError) as error:
+            logging.warning(
+                "Не вдалося створити новину через Gemini: %s",
+                error
+            )
+            return None
+
+    logging.warning(
+        "Новину пропущено: не вдалося отримати український текст."
+    )
+
+    return None
 
 
 # =====================================
-# СТВОРЕННЯ ЦІКАВОГО МАТЕРІАЛУ
+# НАВЧАЛЬНІ МАТЕРІАЛИ
 # =====================================
 
 def choose_topic():
@@ -459,19 +517,17 @@ def choose_topic():
 def create_topic_fallback(topic):
     return (
         f"🎯 {topic}\n\n"
-        "Щоб краще опанувати цю тему, не намагайся змінити "
-        "всю свою гру за один матч. Розбий навчання на невеликі "
-        "кроки та зосередься на одній конкретній навичці.\n\n"
+        "Щоб покращити свою гру, не намагайся змінити "
+        "все одразу. Зосередься на одній навичці та "
+        "поступово відпрацьовуй її під час матчів.\n\n"
         "📌 Як тренуватися:\n"
-        "1. Перед матчем визнач, що саме хочеш покращити.\n"
-        "2. Під час гри свідомо звертай увагу на цю навичку.\n"
-        "3. Після матчу згадай одну вдалішу ситуацію та одну помилку.\n"
+        "1. Перед грою визнач, що саме хочеш покращити.\n"
+        "2. Під час матчу звертай увагу на цю навичку.\n"
+        "3. Після гри згадай одну вдалу ситуацію та одну помилку.\n"
         "4. Наступного разу спробуй виправити саме цю помилку.\n\n"
-        "💡 Не оцінюй прогрес лише за перемогами чи поразками. "
-        "Регулярна практика та аналіз власних рішень допомагають "
-        "краще розуміти гру.\n\n"
-        "🔥 Маленькі покращення з часом складаються "
-        "у помітний результат."
+        "💡 Не оцінюй прогрес лише за перемогами. "
+        "Аналіз власних рішень допомагає краще розуміти гру.\n\n"
+        "🔥 Регулярна практика складається з маленьких кроків!"
     )
 
 
@@ -479,32 +535,32 @@ def create_interesting_post():
     topic = choose_topic()
 
     prompt = f"""
-Ти досвідчений тренер і редактор українського Telegram-каналу про CS2.
+Ти досвідчений український тренер з Counter-Strike 2.
 
-Створи корисну, цікаву та грамотну публікацію на тему:
+Створи цікаву та корисну публікацію для українського Telegram-каналу.
 
+ТЕМА:
 {topic}
 
-Вимоги:
-1. Пиши природною українською, зрозуміло для звичайного гравця.
-2. Не вигадуй конкретних налаштувань, команд, назв позицій або механік.
-3. Якщо не впевнений у точному факті — не стверджуй його.
-4. Не вигадуй професійних гравців, турнірів, статистики та цитат.
-5. Дай 3–5 практичних порад, якщо тема це дозволяє.
-6. Поясни, як застосувати пораду у справжньому матчі.
-7. Не повторюй одну думку різними словами.
-8. Не пиши загальних фраз заради обсягу.
-9. Не додавай посилань.
-10. Не вигадуй, що порада гарантовано підвищить рейтинг.
+ОБОВ'ЯЗКОВО:
+- Пиши виключно українською мовою.
+- Не використовуй англійські речення.
+- Не використовуй російську мову.
+- Не вигадуй ігрових механік, команд або налаштувань.
+- Дай 3–5 практичних порад.
+- Поясни, як застосувати їх у справжньому матчі.
+- Не повторюй одну думку кілька разів.
+- Не додавай посилань.
+- Не обіцяй гарантованого підвищення рейтингу.
 
-Красиве оформлення:
+ФОРМАТ:
 
 🎯 Зрозумілий заголовок
 
-Короткий вступ, який зацікавить читача.
+Короткий вступ.
 
 📌 Що варто робити?
-Кілька конкретних порад списком.
+Кілька конкретних порад.
 
 💡 Корисна порада:
 Практичне пояснення.
@@ -512,7 +568,6 @@ def create_interesting_post():
 🔥 Коротке завершення.
 
 Використовуй 3–6 доречних емодзі.
-Роби абзаци короткими.
 Обсяг 100–160 слів.
 
 Поверни тільки готовий допис українською мовою.
@@ -521,15 +576,21 @@ def create_interesting_post():
     try:
         post = generate_with_gemini(prompt)
 
+        if is_ukrainian_text(post):
+            return topic, post
+
+        logging.warning(
+            "Навчальний матеріал від Gemini не українською. "
+            "Використовуємо український резервний текст."
+        )
+
     except (GeminiTemporaryError, GeminiPermanentError) as error:
         logging.warning(
-            "Gemini не створив навчальний матеріал. "
-            "Використовуємо резервну пораду: %s",
+            "Gemini недоступний для навчального матеріалу: %s",
             error
         )
-        post = create_topic_fallback(topic)
 
-    return topic, post
+    return topic, create_topic_fallback(topic)
 
 
 # =====================================
@@ -537,6 +598,11 @@ def create_interesting_post():
 # =====================================
 
 def send_telegram(text):
+    if not is_ukrainian_text(text):
+        raise RuntimeError(
+            "Публікацію зупинено: текст не пройшов перевірку української мови."
+        )
+
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
 
     message = "🔥 CS2 NEWS\n\n" + text
@@ -560,7 +626,7 @@ def send_telegram(text):
             f"Telegram відхилив повідомлення: {result}"
         )
 
-    logging.info("Повідомлення успішно надіслано в Telegram.")
+    logging.info("Українську публікацію успішно надіслано в Telegram.")
 
 
 # =====================================
@@ -574,13 +640,13 @@ def main():
     if not CHAT_ID:
         raise RuntimeError("Не задано CHAT_ID.")
 
+    init_database()
+
     if not GEMINI_API_KEY:
         logging.warning(
-            "GEMINI_API_KEY відсутній. Бот працюватиме "
-            "з резервними текстами."
+            "GEMINI_API_KEY відсутній. "
+            "Бот використовуватиме резервні українські матеріали."
         )
-
-    init_database()
 
     logging.info("CS2 NEWS BOT запущено.")
 
@@ -589,22 +655,31 @@ def main():
     if items:
         item = items[0]
 
-        logging.info("Знайдено новину: %s", item["title"])
+        logging.info(
+            "Знайдено новину: %s",
+            item["title"]
+        )
 
         post = create_news_post(item)
 
-        # Якщо Telegram не прийме повідомлення,
-        # новина не буде позначена як опублікована.
-        send_telegram(post)
+        if post:
+            send_telegram(post)
 
-        remember_post(item["url"])
+            # Позначаємо новину тільки після успішного надсилання.
+            remember_post(item["url"])
 
-        logging.info("Новину успішно опубліковано.")
-        return
+            logging.info("Українську новину успішно опубліковано.")
+            return
 
-    logging.info(
-        "Новин немає. Створюємо цікавий матеріал про CS2."
-    )
+        logging.warning(
+            "Новину не вдалося підготувати українською. "
+            "Переходимо до навчальної публікації."
+        )
+
+    else:
+        logging.info(
+            "Свіжих новин немає. Створюємо матеріал про CS2."
+        )
 
     topic, post = create_interesting_post()
 
@@ -612,7 +687,10 @@ def main():
 
     remember_topic(topic)
 
-    logging.info("Цікавий матеріал опубліковано: %s", topic)
+    logging.info(
+        "Український матеріал опубліковано: %s",
+        topic
+    )
 
 
 if __name__ == "__main__":
