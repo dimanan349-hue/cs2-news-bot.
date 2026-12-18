@@ -186,10 +186,19 @@ def get_recent_items():
                     "title": title,
                     "summary": summary[:3500],
                     "url": url,
+                    "published": published
                 })
 
         except Exception as error:
             logging.warning("Помилка RSS: %s", error)
+
+    # Спочатку публікуємо найсвіжіші новини.
+    items.sort(
+        key=lambda item: item["published"] or datetime.min.replace(
+            tzinfo=timezone.utc
+        ),
+        reverse=True
+    )
 
     return items
 
@@ -199,6 +208,10 @@ def get_recent_items():
 # =====================================
 
 class GeminiTemporaryError(Exception):
+    pass
+
+
+class GeminiPermanentError(Exception):
     pass
 
 
@@ -214,6 +227,9 @@ def clean_text(text):
 
 
 def generate_with_gemini(prompt):
+    if not GEMINI_API_KEY:
+        raise GeminiPermanentError("Не задано GEMINI_API_KEY.")
+
     api_url = (
         f"https://generativelanguage.googleapis.com/v1beta/"
         f"models/{GEMINI_MODEL}:generateContent"
@@ -237,27 +253,47 @@ def generate_with_gemini(prompt):
         }
     }
 
+    # Три спроби з поступовим збільшенням паузи.
     for attempt in range(3):
         try:
             response = requests.post(
                 api_url,
                 headers=headers,
                 json=payload,
-                timeout=(20, 60)
+                timeout=(20, 90)
             )
 
             if response.status_code in (429, 500, 502, 503, 504):
+                logging.warning(
+                    "Gemini HTTP %s. Відповідь: %s",
+                    response.status_code,
+                    response.text[:500]
+                )
                 raise GeminiTemporaryError(
-                    f"Тимчасова помилка Gemini: {response.status_code}"
+                    f"Тимчасова помилка Gemini: HTTP {response.status_code}"
                 )
 
-            response.raise_for_status()
+            if response.status_code >= 400:
+                logging.error(
+                    "Gemini HTTP %s. Відповідь: %s",
+                    response.status_code,
+                    response.text[:1000]
+                )
+                raise GeminiPermanentError(
+                    f"Помилка Gemini HTTP {response.status_code}"
+                )
 
             data = response.json()
             candidates = data.get("candidates", [])
 
             if not candidates:
-                raise ValueError("Gemini не повернув текст.")
+                logging.warning(
+                    "Gemini не повернув candidates: %s",
+                    str(data)[:1000]
+                )
+                raise GeminiTemporaryError(
+                    "Gemini не повернув текст."
+                )
 
             parts = candidates[0].get("content", {}).get("parts", [])
 
@@ -268,24 +304,82 @@ def generate_with_gemini(prompt):
 
             result = clean_text(result)
 
-            if len(result) < 180:
-                raise ValueError("Текст занадто короткий.")
+            if len(result) < 100:
+                raise GeminiTemporaryError(
+                    "Gemini повернув занадто короткий текст."
+                )
 
             if len(result) > 3500:
                 result = result[:3450].rsplit(" ", 1)[0] + "…"
 
+            logging.info("Gemini успішно створив текст.")
             return result
 
+        except GeminiPermanentError:
+            raise
+
         except GeminiTemporaryError:
-            logging.warning("Gemini тимчасово недоступний.")
+            pass
 
         except requests.exceptions.Timeout:
-            logging.warning("Час очікування Gemini вичерпано.")
+            logging.warning(
+                "Gemini: перевищено час очікування, спроба %s/3.",
+                attempt + 1
+            )
+
+        except requests.exceptions.RequestException as error:
+            logging.warning(
+                "Помилка з'єднання з Gemini, спроба %s/3: %s",
+                attempt + 1,
+                error
+            )
+
+        except (ValueError, KeyError) as error:
+            logging.warning(
+                "Не вдалося обробити відповідь Gemini: %s",
+                error
+            )
 
         if attempt < 2:
-            time.sleep(8 * (attempt + 1))
+            pause = 10 * (attempt + 1)
+            logging.info("Наступна спроба Gemini через %s секунд.", pause)
+            time.sleep(pause)
 
-    raise GeminiTemporaryError("Gemini не відповів після трьох спроб.")
+    raise GeminiTemporaryError(
+        "Gemini не відповів після трьох спроб."
+    )
+
+
+# =====================================
+# РЕЗЕРВНИЙ ТЕКСТ ДЛЯ НОВИНИ
+# =====================================
+
+def create_news_fallback(item):
+    title = clean_text(item["title"])
+    summary = clean_text(item["summary"])
+
+    if summary:
+        if len(summary) > 1200:
+            summary = summary[:1150].rsplit(" ", 1)[0] + "…"
+
+        post = (
+            f"📰 {title}\n\n"
+            f"{summary}\n\n"
+            "🎮 Це новина зі світу Counter-Strike 2, "
+            "за якою варто стежити. Щойно з'явиться більше "
+            "підтвердженої інформації, її можна буде доповнити."
+        )
+    else:
+        post = (
+            f"📰 {title}\n\n"
+            "У світі Counter-Strike 2 з'явилася нова інформація. "
+            "Поки що подробиць у джерелі небагато, тому не будемо "
+            "додавати непідтверджені факти.\n\n"
+            "🎮 Стежимо за розвитком подій і чекатимемо "
+            "на додаткову інформацію."
+        )
+
+    return post
 
 
 # =====================================
@@ -329,7 +423,15 @@ def create_news_post(item):
 Поверни тільки готовий допис.
 """
 
-    return generate_with_gemini(prompt)
+    try:
+        return generate_with_gemini(prompt)
+
+    except (GeminiTemporaryError, GeminiPermanentError) as error:
+        logging.warning(
+            "Gemini не створив новину. Використовуємо резервний текст: %s",
+            error
+        )
+        return create_news_fallback(item)
 
 
 # =====================================
@@ -338,6 +440,7 @@ def create_news_post(item):
 
 def choose_topic():
     used = get_used_topics()
+
     available = [
         topic for topic in TOPICS
         if topic not in used
@@ -351,6 +454,25 @@ def choose_topic():
         available = TOPICS[:]
 
     return random.choice(available)
+
+
+def create_topic_fallback(topic):
+    return (
+        f"🎯 {topic}\n\n"
+        "Щоб краще опанувати цю тему, не намагайся змінити "
+        "всю свою гру за один матч. Розбий навчання на невеликі "
+        "кроки та зосередься на одній конкретній навичці.\n\n"
+        "📌 Як тренуватися:\n"
+        "1. Перед матчем визнач, що саме хочеш покращити.\n"
+        "2. Під час гри свідомо звертай увагу на цю навичку.\n"
+        "3. Після матчу згадай одну вдалішу ситуацію та одну помилку.\n"
+        "4. Наступного разу спробуй виправити саме цю помилку.\n\n"
+        "💡 Не оцінюй прогрес лише за перемогами чи поразками. "
+        "Регулярна практика та аналіз власних рішень допомагають "
+        "краще розуміти гру.\n\n"
+        "🔥 Маленькі покращення з часом складаються "
+        "у помітний результат."
+    )
 
 
 def create_interesting_post():
@@ -396,7 +518,16 @@ def create_interesting_post():
 Поверни тільки готовий допис українською мовою.
 """
 
-    post = generate_with_gemini(prompt)
+    try:
+        post = generate_with_gemini(prompt)
+
+    except (GeminiTemporaryError, GeminiPermanentError) as error:
+        logging.warning(
+            "Gemini не створив навчальний матеріал. "
+            "Використовуємо резервну пораду: %s",
+            error
+        )
+        post = create_topic_fallback(topic)
 
     return topic, post
 
@@ -444,7 +575,10 @@ def main():
         raise RuntimeError("Не задано CHAT_ID.")
 
     if not GEMINI_API_KEY:
-        raise RuntimeError("Не задано GEMINI_API_KEY.")
+        logging.warning(
+            "GEMINI_API_KEY відсутній. Бот працюватиме "
+            "з резервними текстами."
+        )
 
     init_database()
 
@@ -457,24 +591,20 @@ def main():
 
         logging.info("Знайдено новину: %s", item["title"])
 
-        try:
-            post = create_news_post(item)
-            send_telegram(post)
+        post = create_news_post(item)
 
-            remember_post(item["url"])
+        # Якщо Telegram не прийме повідомлення,
+        # новина не буде позначена як опублікована.
+        send_telegram(post)
 
-            logging.info("Новину успішно опубліковано.")
-            return
+        remember_post(item["url"])
 
-        except GeminiTemporaryError:
-            logging.exception("Gemini недоступний. Новину не втрачено.")
-            raise
+        logging.info("Новину успішно опубліковано.")
+        return
 
-        except Exception:
-            logging.exception("Помилка під час публікації новини.")
-            raise
-
-    logging.info("Новин немає. Створюємо цікавий матеріал про CS2.")
+    logging.info(
+        "Новин немає. Створюємо цікавий матеріал про CS2."
+    )
 
     topic, post = create_interesting_post()
 
