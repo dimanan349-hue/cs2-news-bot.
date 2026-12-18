@@ -120,30 +120,24 @@ def remember_post(url):
 
 
 
+
 def write_with_ai(item):
     prompt = f"""
-Ти — професійний журналіст українського Telegram-каналу
-про Counter-Strike 2.
+Ти — журналіст українського Telegram-каналу про Counter-Strike 2.
 
-Твоє завдання — написати повноцінну, цікаву новину,
-а не просто перекласти заголовок.
+Напиши цікаву, зрозумілу та змістовну новину.
 
 ВИМОГИ:
-- Виключно українська мова.
-- Приблизно 200–400 символів.
+- Тільки українська мова.
+- Бажано 200–400 символів, якщо інформації достатньо.
 - 2–4 змістовні речення.
-- Поясни, що саме сталося.
-- Розкажи, чому ця новина важлива або цікава гравцям.
+- Поясни, що сталося і чому це цікаво гравцям.
 - Збережи імена гравців, команд і турнірів.
-- Не вигадуй фактів, дат, результатів та цитат.
+- Не вигадуй фактів, дат, результатів або цитат.
 - Не додавай посилань, сайтів і джерел.
-- Не додавай хештегів.
-- Використовуй 1–3 доречні емодзі.
-- Не починай із фрази "Ось новина".
-- Поверни тільки готовий допис.
-
-Якщо в матеріалі недостатньо інформації для повноцінної
-новини, поверни тільки SKIP.
+- Додай 1–3 доречні емодзі.
+- Якщо інформації недостатньо, поверни SKIP.
+- Поверни тільки готовий текст.
 
 ЗАГОЛОВОК:
 {item['title']}
@@ -160,14 +154,14 @@ def write_with_ai(item):
     payload = {
         "contents": [{"parts": [{"text": prompt}]}],
         "generationConfig": {
-            "temperature": 0.55,
-            "maxOutputTokens": 400,
+            "temperature": 0.45,
+            "maxOutputTokens": 350,
         },
     }
 
-    for attempt in range(3):
+    for attempt in range(4):
         try:
-            print(f"Генерація новини: спроба {attempt + 1}/3")
+            print(f"Запит Gemini: спроба {attempt + 1}/4")
 
             response = requests.post(
                 url,
@@ -181,7 +175,8 @@ def write_with_ai(item):
             candidates = data.get("candidates", [])
 
             if not candidates:
-                raise RuntimeError("Gemini не повернув новину")
+                print("Gemini не повернув текст.")
+                return None
 
             parts = candidates[0].get("content", {}).get("parts", [])
             text = "".join(
@@ -191,15 +186,15 @@ def write_with_ai(item):
             if not text or text.upper() == "SKIP":
                 return None
 
-            text = re.sub(r"https?://\S+|www\.\S+", "", text)
+            text = re.sub(
+                r"https?://\S+|www\.\S+",
+                "",
+                text
+            )
             text = re.sub(r"\s+", " ", text).strip()
 
-            # Не публікуємо уривки замість повноцінної новини
-            if len(text) < 120:
-                print(f"Занадто коротка відповідь Gemini: {text}")
-                if attempt < 2:
-                    time.sleep(4)
-                    continue
+            if len(text) < 100:
+                print("Відповідь надто коротка. Пропускаю новину.")
                 return None
 
             return text[:400]
@@ -207,12 +202,16 @@ def write_with_ai(item):
         except requests.exceptions.RequestException as exc:
             print(f"Помилка Gemini: {exc}")
 
-            if attempt == 2:
-                raise
+            if attempt == 3:
+                print("Gemini тимчасово недоступний.")
+                return None
 
-            time.sleep(5)
+            wait_seconds = [5, 15, 30][attempt]
+            print(f"Повторна спроба через {wait_seconds} секунд.")
+            time.sleep(wait_seconds)
 
     return None
+
 
 
     # До трьох спроб звернення до Gemini
