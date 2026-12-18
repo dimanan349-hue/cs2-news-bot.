@@ -22,6 +22,10 @@ FEEDS = [
 DB_PATH = "data/posted.sqlite3"
 
 
+class GeminiTemporaryError(Exception):
+    pass
+
+
 def clean_text(value):
     value = html.unescape(value or "")
     value = re.sub(r"<[^>]+>", " ", value)
@@ -121,21 +125,30 @@ def remember_post(url):
 
 def write_with_ai(item):
     prompt = f"""
-Ти — журналіст українського Telegram-каналу про Counter-Strike 2.
+Ти — автор українського Telegram-каналу про Counter-Strike 2.
 
-Напиши цікаву, зрозумілу та змістовну новину.
+Твоє завдання — перетворити новину на короткий, цікавий допис для гравців CS2.
 
-ВИМОГИ:
-- Тільки українська мова.
-- Бажано 200–400 символів, якщо інформації достатньо.
-- 2–4 змістовні речення.
-- Поясни, що сталося і чому це цікаво гравцям.
-- Збережи імена гравців, команд і турнірів.
+ТЕМИ, ЯКІ НАС ЦІКАВЛЯТЬ:
+- Оновлення CS2, патчі, зміни та нові функції гри.
+- Цікаві моменти з кіберспорту, турнірів і матчів.
+- Переходи гравців, зміни складів і тренерів.
+- Новини команд, гравців та професійної сцени.
+- Цікаві факти, ігрові фішки та події навколо Counter-Strike.
+
+ВИМОГИ ДО ТЕКСТУ:
+- Пиши тільки українською мовою.
+- Орієнтуйся на 2–4 речення.
+- Бажана довжина — 150–400 символів, якщо інформації достатньо.
+- Пиши живо, цікаво та зрозуміло, без канцеляризмів.
+- Пояснюй, що сталося і чим це цікаво гравцям.
+- Зберігай імена гравців, команди та назви турнірів.
 - Не вигадуй фактів, дат, результатів або цитат.
 - Не додавай посилань, сайтів і джерел.
 - Додай 1–3 доречні емодзі.
-- Якщо інформації недостатньо, поверни SKIP.
-- Поверни тільки готовий текст.
+- Не розтягуй коротку новину заради довжини.
+- Якщо матеріал не стосується CS2 або інформації недостатньо, поверни SKIP.
+- Поверни тільки готовий текст без заголовків на кшталт "Ось новина".
 
 ЗАГОЛОВОК:
 {item['title']}
@@ -157,9 +170,9 @@ def write_with_ai(item):
         },
     }
 
-    for attempt in range(4):
+    for attempt in range(2):
         try:
-            print(f"Запит Gemini: спроба {attempt + 1}/4")
+            print(f"Запит Gemini: спроба {attempt + 1}/2")
 
             response = requests.post(
                 url,
@@ -167,6 +180,12 @@ def write_with_ai(item):
                 json=payload,
                 timeout=(15, 30),
             )
+
+            if response.status_code in (429, 503):
+                raise GeminiTemporaryError(
+                    f"Gemini повернув помилку HTTP {response.status_code}"
+                )
+
             response.raise_for_status()
 
             data = response.json()
@@ -197,18 +216,26 @@ def write_with_ai(item):
 
             return text[:400]
 
+        except GeminiTemporaryError:
+            raise
+
+        except requests.exceptions.Timeout as exc:
+            print(f"Gemini не відповів вчасно: {exc}")
+
+            if attempt == 1:
+                raise GeminiTemporaryError(
+                    "Gemini двічі не відповів вчасно."
+                ) from exc
+
+            print("Повторна спроба через 5 секунд.")
+            time.sleep(5)
+
         except requests.exceptions.RequestException as exc:
-            print(f"Помилка Gemini: {exc}")
+            raise GeminiTemporaryError(
+                f"Помилка з'єднання з Gemini: {exc}"
+            ) from exc
 
-            if attempt == 3:
-                print("Gemini тимчасово недоступний.")
-                return None
-
-            wait_seconds = [5, 15, 30][attempt]
-            print(f"Повторна спроба через {wait_seconds} секунд.")
-            time.sleep(wait_seconds)
-
-    return None
+    raise GeminiTemporaryError("Gemini тимчасово недоступний.")
 
 
 def send_telegram(message):
@@ -257,8 +284,10 @@ def main():
 
         try:
             ai_text = write_with_ai(item)
-        except Exception as exc:
-            print(f"Не вдалося створити новину: {exc}")
+
+        except GeminiTemporaryError as exc:
+            print(f"Gemini тимчасово недоступний: {exc}")
+            print("Зупиняю роботу. Новина залишиться для наступного запуску.")
             return
 
         if not ai_text:
