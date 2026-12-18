@@ -1,3 +1,4 @@
+
 import os
 import re
 import html
@@ -10,7 +11,7 @@ import requests
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 CHAT_ID = os.environ["CHAT_ID"]
 GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
 
 FEEDS = [
     "https://www.hltv.org/rss/news",
@@ -33,7 +34,7 @@ def get_recent_items():
         try:
             response = requests.get(
                 feed_url,
-                headers={"User-Agent": "CS2NewsBot/1.0 (RSS reader)"},
+                headers={"User-Agent": "CS2NewsBot/1.0"},
                 timeout=25,
             )
             response.raise_for_status()
@@ -42,7 +43,10 @@ def get_recent_items():
             for entry in feed.entries:
                 link = (entry.get("link") or "").strip()
                 title = clean_text(entry.get("title"))
-                summary = clean_text(entry.get("summary") or entry.get("description"))
+                summary = clean_text(
+                    entry.get("summary") or entry.get("description")
+                )
+
                 if not link or not title:
                     continue
 
@@ -50,6 +54,7 @@ def get_recent_items():
                 parsed = entry.get("published_parsed") or entry.get("updated_parsed")
                 if parsed:
                     published = datetime(*parsed[:6], tzinfo=timezone.utc)
+
                 if published and published < cutoff:
                     continue
 
@@ -58,10 +63,10 @@ def get_recent_items():
                     "summary": summary[:1800],
                     "link": link,
                     "published": published or datetime.now(timezone.utc),
-                    "source": feed.feed.get("title", feed_url),
                 })
+
         except Exception as exc:
-            print(f"Не вдалося прочитати RSS {feed_url}: {exc}")
+            print(f"Помилка RSS: {exc}")
 
     items.sort(key=lambda item: item["published"], reverse=True)
     return items
@@ -80,8 +85,9 @@ def init_db():
 
 def was_posted(url):
     with sqlite3.connect(DB_PATH) as conn:
-        row = conn.execute("SELECT 1 FROM posted WHERE url = ?", (url,)).fetchone()
-        return row is not None
+        return conn.execute(
+            "SELECT 1 FROM posted WHERE url = ?", (url,)
+        ).fetchone() is not None
 
 
 def remember_post(url):
@@ -94,80 +100,101 @@ def remember_post(url):
 
 def write_with_ai(item):
     prompt = f"""
-Ти — редактор українського Telegram-каналу про Counter-Strike 2.
-Перепиши новину для українських гравців природною, живою українською мовою.
+Ти — редактор професійного українського Telegram-каналу про CS2.
 
-Правила:
-- Пиши лише на основі наданих назви та опису. Не вигадуй факти, результати,
-  дати, цитати, суми чи подробиці, яких немає у вхідних даних.
-- Якщо опису мало, зроби короткий допис на основі заголовка без домислів.
-- 2–4 короткі речення, приблизно 40–75 слів.
-- Додай доречні емодзі, але не більше 3.
-- Не додавай фальшивих закликів, хештегів або вигаданих джерел.
-- Не перекладай імена команд та гравців довільно.
-- Поверни тільки готовий текст допису, без лапок і пояснень.
+Створи коротку, цікаву та зрозумілу новину для гравців Counter-Strike 2.
 
-Джерело: {item['source']}
+ОБОВ'ЯЗКОВІ ПРАВИЛА:
+- Тільки українська мова.
+- Максимум 400 символів разом із пробілами.
+- 1–3 короткі речення.
+- Пиши тільки факти з наданої інформації.
+- Не вигадуй оновлень, дат, результатів чи подробиць.
+- Не додавай посилань, URL, назв сайтів або джерел.
+- Не додавай хештегів.
+- Не пиши вступів типу "Ось новина".
+- Додай 1–2 доречні емодзі.
+- Якщо новина не стосується CS2 або кіберспорту, поверни тільки слово SKIP.
+- Поверни виключно готовий текст.
+
 Заголовок: {item['title']}
 Опис: {item['summary'] or 'Опис відсутній'}
 """
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
+
+    url = (
+        f"https://generativelanguage.googleapis.com/v1beta/"
+        f"models/{GEMINI_MODEL}:generateContent"
+    )
+
     response = requests.post(
         url,
         headers={"x-goog-api-key": GEMINI_API_KEY},
         json={
             "contents": [{"parts": [{"text": prompt}]}],
-            "generationConfig": {"temperature": 0.45, "maxOutputTokens": 260},
+            "generationConfig": {
+                "temperature": 0.35,
+                "maxOutputTokens": 180,
+            },
         },
         timeout=45,
     )
+
     response.raise_for_status()
     data = response.json()
     text = data["candidates"][0]["content"]["parts"][0]["text"].strip()
-    if not text:
-        raise RuntimeError("Gemini повернув порожній текст.")
-    return text
+
+    if not text or text == "SKIP":
+        return None
+
+    # Прибираємо випадкові посилання та зайві переноси
+    text = re.sub(r"https?://\S+", "", text)
+    text = re.sub(r"\s+", " ", text).strip()
+
+    return text[:400]
 
 
 def send_telegram(message):
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
+
     response = requests.post(
         url,
         json={
             "chat_id": CHAT_ID,
-            "text": message[:4000],
-            "disable_web_page_preview": False,
+            "text": message,
+            "disable_web_page_preview": True,
         },
         timeout=25,
     )
+
     response.raise_for_status()
-    result = response.json()
-    if not result.get("ok"):
-        raise RuntimeError(f"Telegram API: {result}")
-    return result
+
+    if not response.json().get("ok"):
+        raise RuntimeError("Помилка відправлення в Telegram")
 
 
 def main():
     init_db()
     items = get_recent_items()
-    if not items:
-        print("Нових матеріалів у RSS не знайдено.")
+
+    for item in items:
+        if was_posted(item["link"]):
+            continue
+
+        ai_text = write_with_ai(item)
+
+        if not ai_text:
+            remember_post(item["link"])
+            continue
+
+        message = "🔥 CS2 NEWS\n\n" + ai_text
+
+        send_telegram(message)
+        remember_post(item["link"])
+
+        print(f"Опубліковано: {item['title']}")
         return
 
-    item = next((entry for entry in items if not was_posted(entry["link"])), None)
-    if item is None:
-        print("Усі знайдені матеріали вже публікувалися.")
-        return
-
-    ai_text = write_with_ai(item)
-    message = (
-        "📰 CS2 NEWS\n\n"
-        f"{ai_text}\n\n"
-        f"🔗 Джерело: {item['link']}"
-    )
-    send_telegram(message)
-    remember_post(item["link"])
-    print(f"Опубліковано: {item['title']}")
+    print("Нових відповідних новин немає.")
 
 
 if __name__ == "__main__":
