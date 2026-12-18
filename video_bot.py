@@ -1,15 +1,14 @@
 
 import os
 import re
-import time
 import html
+import time
 import sqlite3
 import logging
 import random
 from datetime import datetime, timezone
 
 import requests
-import feedparser
 import yt_dlp
 
 
@@ -19,16 +18,17 @@ import yt_dlp
 
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 CHAT_ID = os.getenv("CHAT_ID")
+
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
 
 DB_PATH = "data/video_posted.sqlite3"
 
-MAX_VIDEO_AGE_DAYS = 7
-MAX_CANDIDATES_PER_SOURCE = 10
+MIN_DURATION = 15
+MAX_DURATION = 180
 
 HEADERS = {
-    "User-Agent": "CS2VideoBot/1.0"
+    "User-Agent": "CS2EducationalVideoBot/1.0"
 }
 
 logging.basicConfig(
@@ -36,6 +36,61 @@ logging.basicConfig(
     format="%(asctime)s [%(levelname)s] %(message)s"
 )
 
+
+# =========================
+# НАВЧАЛЬНІ ТЕМИ
+# =========================
+
+SEARCH_QUERIES = [
+    "CS2 smoke lineup tutorial",
+    "CS2 Mirage smokes guide",
+    "CS2 Dust2 smoke lineup",
+    "CS2 flashbang tutorial",
+    "CS2 molotov lineup",
+    "CS2 grenade guide",
+    "CS2 prefire tutorial",
+    "CS2 crosshair placement guide",
+    "CS2 recoil control tutorial",
+    "CS2 movement tutorial",
+    "CS2 positioning tips",
+    "CS2 utility guide"
+]
+
+TIKTOK_TAGS = [
+    "cs2smokes",
+    "cs2tutorial",
+    "cs2utility",
+    "cs2lineups"
+]
+
+EDUCATIONAL_WORDS = [
+    "smoke", "smokes", "smoking",
+    "flash", "flashbang", "flashes",
+    "molotov", "molly",
+    "grenade", "utility",
+    "lineup", "lineups",
+    "tutorial", "guide", "how to",
+    "tips", "trick", "tricks",
+    "prefire", "crosshair",
+    "recoil", "spray",
+    "position", "positioning",
+    "movement", "counter-strafe",
+    "nade", "throw"
+]
+
+BAD_WORDS = [
+    "full match", "full game",
+    "live stream", "livestream",
+    "watch party", "vod",
+    "tournament highlights",
+    "best moments of the tournament",
+    "full tournament",
+    "entire match",
+    "pro match",
+    "official broadcast",
+    "finals full",
+    "semi final full"
+]
 
 # =========================
 # БАЗА ДАНИХ
@@ -81,54 +136,58 @@ def remember_video(url, source):
 
 
 # =========================
-# ДОПОМОГА ДЛЯ ПОШУКУ
+# ПЕРЕВІРКА ВІДЕО
 # =========================
 
 def clean_url(url):
     if not url:
         return None
 
-    url = url.strip()
-
-    if "youtube.com/shorts/" in url:
-        return url.split("?")[0]
-
-    if "youtu.be/" in url:
-        return url.split("?")[0]
-
-    if "youtube.com/watch" in url:
-        return url.split("&")[0]
-
-    if "tiktok.com/" in url:
-        return url.split("?")[0]
-
-    if "reddit.com/" in url:
-        return url.split("?")[0]
-
-    return url
+    return url.strip().split("?")[0] if "tiktok.com" in url else url.strip()
 
 
-def is_cs2_related(title, description=""):
+def is_educational(title, description=""):
     text = (title + " " + description).lower()
 
-    keywords = [
-        "cs2",
-        "cs:go",
-        "counter-strike",
-        "counter strike",
-        "counterstrike",
-        "mirage",
-        "dust2",
-        "inferno",
-        "ancient",
-        "anubis",
-        "nuke",
-        "overpass",
-        "vertigo",
-        "csgo"
-    ]
+    if any(word in text for word in BAD_WORDS):
+        return False
 
-    return any(word in text for word in keywords)
+    return any(word in text for word in EDUCATIONAL_WORDS)
+
+
+def valid_duration(duration):
+    try:
+        duration = float(duration)
+    except (TypeError, ValueError):
+        return False
+
+    return MIN_DURATION <= duration <= MAX_DURATION
+
+
+def make_video(source, title, url, duration, description=""):
+    if not title or not url:
+        return None
+
+    if not url.startswith("http"):
+        return None
+
+    if not valid_duration(duration):
+        return None
+
+    if not is_educational(title, description):
+        return None
+
+    url = clean_url(url)
+
+    if not url or already_posted(url):
+        return None
+
+    return {
+        "source": source,
+        "title": title.strip(),
+        "url": url,
+        "duration": int(float(duration))
+    }
 
 
 # =========================
@@ -136,14 +195,7 @@ def is_cs2_related(title, description=""):
 # =========================
 
 def search_youtube():
-    logging.info("Шукаю відео на YouTube...")
-
-    queries = [
-        "CS2 highlights",
-        "CS2 best moments",
-        "Counter Strike 2 funny moments",
-        "CS2 pro plays"
-    ]
+    logging.info("Шукаю короткі навчальні відео на YouTube...")
 
     results = []
 
@@ -157,10 +209,10 @@ def search_youtube():
 
     try:
         with yt_dlp.YoutubeDL(options) as ydl:
-            for query in queries:
+            for query in SEARCH_QUERIES:
                 try:
                     info = ydl.extract_info(
-                        f"ytsearch{MAX_CANDIDATES_PER_SOURCE}:{query}",
+                        f"ytsearch10:{query}",
                         download=False
                     )
 
@@ -168,27 +220,25 @@ def search_youtube():
                         if not item:
                             continue
 
-                        title = item.get("title", "")
-                        url = item.get("url") or item.get("webpage_url")
+                        video_id = item.get("id")
+                        url = item.get("webpage_url")
 
-                        if not url:
-                            continue
+                        if not url and video_id:
+                            url = (
+                                "https://www.youtube.com/watch?v="
+                                + video_id
+                            )
 
-                        if not url.startswith("http"):
-                            video_id = item.get("id")
-                            if video_id:
-                                url = f"https://www.youtube.com/watch?v={video_id}"
+                        video = make_video(
+                            "YouTube",
+                            item.get("title", ""),
+                            url,
+                            item.get("duration"),
+                            item.get("description", "")
+                        )
 
-                        url = clean_url(url)
-
-                        if not url or not is_cs2_related(title):
-                            continue
-
-                        results.append({
-                            "source": "YouTube",
-                            "title": title,
-                            "url": url
-                        })
+                        if video:
+                            results.append(video)
 
                 except Exception as error:
                     logging.warning(
@@ -199,6 +249,8 @@ def search_youtube():
     except Exception as error:
         logging.error("YouTube недоступний: %s", error)
 
+    logging.info("YouTube: придатних відео %s", len(results))
+
     return results
 
 
@@ -207,14 +259,9 @@ def search_youtube():
 # =========================
 
 def search_tiktok():
-    logging.info("Шукаю відео в TikTok...")
+    logging.info("Шукаю навчальні відео в TikTok...")
 
     results = []
-
-    hashtag_pages = [
-        "https://www.tiktok.com/tag/cs2",
-        "https://www.tiktok.com/tag/counterstrike2"
-    ]
 
     options = {
         "quiet": True,
@@ -226,47 +273,49 @@ def search_tiktok():
 
     try:
         with yt_dlp.YoutubeDL(options) as ydl:
-            for page in hashtag_pages:
+            for tag in TIKTOK_TAGS:
                 try:
+                    page = f"https://www.tiktok.com/tag/{tag}"
+
                     info = ydl.extract_info(
                         page,
                         download=False
                     )
 
-                    entries = (info or {}).get("entries", [])
-
-                    for item in entries or []:
+                    for item in (info or {}).get("entries", []):
                         if not item:
                             continue
 
-                        title = item.get("title", "")
-                        url = item.get("url") or item.get("webpage_url")
+                        url = (
+                            item.get("webpage_url")
+                            or item.get("url")
+                        )
 
-                        if not url:
+                        if not url or not url.startswith("http"):
                             continue
 
-                        if not url.startswith("http"):
-                            continue
+                        video = make_video(
+                            "TikTok",
+                            item.get("title", ""),
+                            url,
+                            item.get("duration"),
+                            item.get("description", "")
+                        )
 
-                        url = clean_url(url)
-
-                        if not url or "tiktok.com/" not in url:
-                            continue
-
-                        results.append({
-                            "source": "TikTok",
-                            "title": title or "Відео про CS2",
-                            "url": url
-                        })
+                        if video:
+                            results.append(video)
 
                 except Exception as error:
                     logging.warning(
-                        "TikTok-сторінка недоступна: %s",
+                        "TikTok #%s недоступний: %s",
+                        tag,
                         error
                     )
 
     except Exception as error:
         logging.error("Помилка TikTok: %s", error)
+
+    logging.info("TikTok: придатних відео %s", len(results))
 
     return results
 
@@ -276,56 +325,84 @@ def search_tiktok():
 # =========================
 
 def search_reddit():
-    logging.info("Шукаю відео на Reddit...")
-
-    queries = [
-        "CS2",
-        "CounterStrike",
-        "CS2 highlights"
-    ]
+    logging.info("Шукаю навчальні кліпи на Reddit...")
 
     results = []
 
+    queries = [
+        "CS2 smoke lineup",
+        "CS2 flashbang",
+        "CS2 molotov lineup",
+        "CS2 tutorial",
+        "CS2 utility"
+    ]
+
     for query in queries:
         try:
-            url = (
-                "https://www.reddit.com/search.rss"
-                f"?q={requests.utils.quote(query)}"
-                "&sort=new&t=week"
-            )
-
             response = requests.get(
-                url,
+                "https://www.reddit.com/search.json",
+                params={
+                    "q": query,
+                    "sort": "new",
+                    "t": "month",
+                    "limit": 25,
+                    "type": "link"
+                },
                 headers=HEADERS,
                 timeout=20
             )
+
             response.raise_for_status()
 
-            feed = feedparser.parse(response.content)
+            posts = (
+                response.json()
+                .get("data", {})
+                .get("children", [])
+            )
 
-            for entry in feed.entries[:MAX_CANDIDATES_PER_SOURCE]:
-                title = entry.get("title", "")
-                link = entry.get("link", "")
+            for post in posts:
+                data = post.get("data", {})
 
-                if not link or not is_cs2_related(title):
+                title = data.get("title", "")
+                permalink = data.get("permalink", "")
+
+                if not permalink:
                     continue
 
-                link = clean_url(link)
+                media = data.get("media") or {}
+                reddit_video = media.get("reddit_video") or {}
 
-                if not link:
-                    continue
+                duration = reddit_video.get("duration")
 
-                results.append({
-                    "source": "Reddit",
-                    "title": title,
-                    "url": link
-                })
+                if not duration:
+                    duration = (
+                        data.get("secure_media", {})
+                        .get("reddit_video", {})
+                        .get("duration")
+                    )
+
+                url = "https://www.reddit.com" + permalink
+
+                video = make_video(
+                    "Reddit",
+                    title,
+                    url,
+                    duration,
+                    data.get("selftext", "")
+                )
+
+                if video:
+                    results.append(video)
 
         except Exception as error:
             logging.warning(
-                "Помилка пошуку Reddit: %s",
+                "Помилка Reddit: %s",
                 error
             )
+
+        time.sleep(1)
+
+    logging.info("Reddit: придатних відео %s", len(results))
 
     return results
 
@@ -335,33 +412,35 @@ def search_reddit():
 # =========================
 
 def generate_caption(video):
-    source = video["source"]
-    title = video["title"]
+    fallback = (
+        "🎯 Корисний короткий момент для твоєї гри в CS2!\n\n"
+        "Переглянь прийом і спробуй використати його "
+        "у наступному матчі."
+    )
 
     if not GEMINI_API_KEY:
-        return (
-            "🎬 Цікаве відео про Counter-Strike 2!\n\n"
-            "Переглядай і ділися враженнями в коментарях."
-        )
+        return fallback
 
     prompt = f"""
-Напиши короткий допис українською мовою для Telegram-каналу
-про Counter-Strike 2.
+Створи короткий допис українською мовою для Telegram-каналу
+про навчальне відео з Counter-Strike 2.
 
-Джерело: {source}
-Назва відео: {title}
+Назва відео: {video['title']}
+Джерело: {video['source']}
+Тривалість: {video['duration']} секунд.
 
-Вимоги:
-- 2-3 короткі речення.
-- Природна, грамотна українська.
-- Доречні емодзі.
-- Не вигадуй, що саме відбувається у відео.
-- Не вигадуй результати матчів, імена гравців або факти.
-- Не пиши англійськими реченнями.
-- Не додавай посилання.
-- Зацікав читача переглянути відео.
+Правила:
+1. Заголовок має точно відповідати темі відео.
+2. Напиши 2-3 короткі речення.
+3. Поясни, чому цей прийом корисний гравцю.
+4. Не вигадуй зміст відео, якого немає в назві.
+5. Не вигадуй позиції, координати, результати чи імена.
+6. Пиши грамотною природною українською.
+7. Додай 1-2 доречні емодзі.
+8. Не додавай посилання.
+9. Не пиши англійськими реченнями.
 
-Поверни тільки готовий текст допису.
+Поверни тільки готовий допис.
 """
 
     api_url = (
@@ -382,6 +461,7 @@ def generate_caption(video):
         )
 
         response.raise_for_status()
+
         data = response.json()
 
         text = (
@@ -389,16 +469,16 @@ def generate_caption(video):
             .strip()
         )
 
-        if len(text) >= 30 and re.search(r"[А-Яа-яІіЇїЄєҐґ]", text):
+        if (
+            len(text) >= 30
+            and re.search(r"[А-Яа-яІіЇїЄєҐґ]", text)
+        ):
             return text
 
     except Exception as error:
-        logging.warning("Gemini не створив опис: %s", error)
+        logging.warning("Gemini недоступний: %s", error)
 
-    return (
-        "🎬 Цікаве відео про Counter-Strike 2!\n\n"
-        "Переглядай та ділися враженнями в коментарях."
-    )
+    return fallback
 
 
 # =========================
@@ -407,21 +487,28 @@ def generate_caption(video):
 
 def choose_video(videos):
     unique = {}
+
     for video in videos:
-        url = clean_url(video.get("url"))
-
-        if not url or already_posted(url):
-            continue
-
-        video["url"] = url
-        unique[url] = video
+        if not already_posted(video["url"]):
+            unique[video["url"]] = video
 
     candidates = list(unique.values())
 
     if not candidates:
         return None
 
+    # Надаємо перевагу навчальним відео,
+    # які мають конкретну тему в назві.
     random.shuffle(candidates)
+
+    candidates.sort(
+        key=lambda item: (
+            "tutorial" in item["title"].lower()
+            or "lineup" in item["title"].lower()
+            or "guide" in item["title"].lower()
+        ),
+        reverse=True
+    )
 
     return candidates[0]
 
@@ -436,16 +523,15 @@ def send_telegram(video, caption):
         return False
 
     text = (
-        "🔥 <b>CS2 VIDEO OF THE DAY</b>\n\n"
+        "🎓 <b>CS2: НАВЧАЛЬНЕ ВІДЕО</b>\n\n"
         f"{html.escape(caption)}\n\n"
+        f"⏱ Тривалість: {video['duration']} сек.\n"
         f"▶️ <a href=\"{html.escape(video['url'], quote=True)}\">"
         "Дивитися відео</a>\n\n"
         f"<i>Джерело: {html.escape(video['source'])}</i>"
     )
 
-    api_url = (
-        f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
-    )
+    api_url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
 
     try:
         response = requests.post(
@@ -464,14 +550,14 @@ def send_telegram(video, caption):
         result = response.json()
 
         if not result.get("ok"):
-            logging.error("Telegram повернув помилку: %s", result)
+            logging.error("Telegram помилка: %s", result)
             return False
 
-        logging.info("Відеопублікацію надіслано.")
+        logging.info("Навчальне відео опубліковано.")
         return True
 
     except Exception as error:
-        logging.error("Не вдалося надіслати допис: %s", error)
+        logging.error("Помилка публікації: %s", error)
         return False
 
 
@@ -480,7 +566,7 @@ def send_telegram(video, caption):
 # =========================
 
 def main():
-    logging.info("Запуск CS2 Video Bot.")
+    logging.info("Запуск CS2 Educational Video Bot.")
 
     init_db()
 
@@ -490,30 +576,31 @@ def main():
     videos.extend(search_tiktok())
     videos.extend(search_reddit())
 
-    logging.info("Знайдено матеріалів: %s", len(videos))
+    logging.info(
+        "Усього знайдено придатних відео: %s",
+        len(videos)
+    )
 
     video = choose_video(videos)
 
     if not video:
         logging.warning(
-            "Немає нового придатного відео. Сьогодні нічого не публікую."
+            "Не знайдено короткого навчального відео. "
+            "Сьогодні публікації не буде."
         )
         return
 
     logging.info(
-        "Обрано відео з %s: %s",
+        "Обрано: %s | %s | %s секунд",
         video["source"],
-        video["title"]
+        video["title"],
+        video["duration"]
     )
 
     caption = generate_caption(video)
 
     if send_telegram(video, caption):
         remember_video(video["url"], video["source"])
-    else:
-        logging.error(
-            "Публікація не вдалася. Відео не позначено як опубліковане."
-        )
 
 
 if __name__ == "__main__":
